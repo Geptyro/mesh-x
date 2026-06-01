@@ -9,6 +9,7 @@ import boxPrimitive from './primitives/box.js'
 import extrudePrimitive from './primitives/extrude.js'
 import zCylinderPrimitive from './primitives/zCylinder.js'
 import spherePrimitive from './primitives/sphere.js'
+import { AnimationWorkspace, FrameAnimation } from './frameAnimation.js'
 
 export { Text, loadFont } from './text.js'
 
@@ -34,4 +35,16 @@ export function Sphere({ name, swatch, uvMode, autoSmoothAngle, radius, rx, ry, 
 	const geo = new GeometryBuilder()
 	spherePrimitive(geo, { rx: rx || radius, ry, rz, segsLat, segsLon })
 	return new Mesh({ name, geometry: geo, swatch, uvMode, autoSmoothAngle })
+}
+
+export function AnimatedMesh({ geometry, groups, chains, recomputeDepthFn, children, ...meshProps }) {
+	const workspace = new AnimationWorkspace(geometry, groups, chains || new Map(), { recomputeDepthFn })
+	if (children) {
+		for (const child of children) {
+			if (child instanceof FrameAnimation) {
+				workspace.generate(child.name, child.frames, child.fn)
+			}
+		}
+	}
+	return new Mesh({ geometry, ...meshProps })
 }

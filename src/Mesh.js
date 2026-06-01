@@ -12,11 +12,12 @@ export default class Mesh extends Node {
 	 * @param {string} [opts.uvMode='box'] - 'point', 'box', 'cylinder', 'sphere'
 	 * @param {number[]} [opts.position]
 	 */
-	constructor({ name, geometry, swatch, uvMode = 'box', position, rotation, scale, animation, autoSmoothAngle } = {}) {
+	constructor({ name, geometry, swatch, uvMode = 'box', position, rotation, scale, animation, autoSmoothAngle, separate } = {}) {
 		super({ name, position, rotation, scale, animation })
 		this.geometry = geometry
 		this.swatch = swatch
 		this.uvMode = uvMode
 		this.autoSmoothAngle = autoSmoothAngle != null ? autoSmoothAngle : null // radians, or null for flat
+		this.separate = separate || false
 	}
 }

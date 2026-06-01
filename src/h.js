@@ -7,6 +7,7 @@ import Bone from './Bone.js'
 import Skin from './Skin.js'
 import Node from './Node.js'
 import { TranslationAnimation, MorphAnimation, RotationAnimation } from './animations.js'
+import { FrameAnimation, RigGroup } from './frameAnimation.js'
 
 const ANIMATION_TYPES = [TranslationAnimation, MorphAnimation, RotationAnimation]
 
@@ -52,6 +53,12 @@ export default function h(type, props, ...children) {
 	if (type === Empty) return new Empty(props)
 	if (type === Cutout) return new Cutout(props)
 	if (ANIMATION_TYPES.includes(type)) return new type(props || {})
+	if (type === FrameAnimation) return new FrameAnimation(props || {})
+	if (type === RigGroup) {
+		const rg = new RigGroup(props || {})
+		for (const c of flat) rg.add(c)
+		return rg
+	}
 	if (type === Mesh) {
 		const mesh = new Mesh(props || {})
 		for (const c of flat) mesh.add(c)
@@ -78,9 +85,12 @@ export default function h(type, props, ...children) {
 			skin.skeleton = rootBone
 			let boneIndex = 0
 			const meshes = []
+			const mountEmpties = []
 
-			function walkBone(bone) {
+			function walkBone(bone, accPos) {
 				const idx = boneIndex++
+				const [bx, by, bz] = bone.position || [0, 0, 0]
+				const pos = [accPos[0] + bx, accPos[1] + by, accPos[2] + bz]
 				const remaining = []
 				for (const child of bone.children) {
 					if (child instanceof Mesh) {
@@ -97,18 +107,24 @@ export default function h(type, props, ...children) {
 							}
 						}
 						meshes.push(child)
+					} else if (child instanceof Empty && child.name?.startsWith('Mount_')) {
+						// Extract mount empties from bone tree with accumulated position
+						const [ex, ey, ez] = child.position || [0, 0, 0]
+						child.position = [pos[0] + ex, pos[1] + ey, pos[2] + ez]
+						mountEmpties.push(child)
 					} else {
 						remaining.push(child)
 					}
 				}
 				bone.children = remaining
 				for (const child of remaining) {
-					if (child instanceof Bone) walkBone(child)
+					if (child instanceof Bone) walkBone(child, pos)
 				}
 			}
 
-			walkBone(rootBone)
+			walkBone(rootBone, [0, 0, 0])
 			for (const m of meshes) skin.add(m)
+			for (const m of mountEmpties) skin.add(m)
 			// Also add non-Bone children directly to skin (e.g. mount empties)
 			for (const c of flat) {
 				if (c !== rootBone) skin.add(c)
@@ -142,6 +158,8 @@ export default function h(type, props, ...children) {
 	if (rotation) node.rotation = rotation
 	if (scale) node.scale = scale
 	if (animation) node.animation = animation
-	for (const c of kept) node.add(c)
+	for (const c of kept) {
+		if (!(c instanceof FrameAnimation)) node.add(c)
+	}
 	return node
 }

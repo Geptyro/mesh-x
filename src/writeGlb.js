@@ -151,6 +151,9 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 
 			if (child instanceof Skin) {
 				skinEntries.push({ node: child, resolvedPosition: resolved, resolvedMatrix: childMat })
+				// Recurse into skin to discover mounted content (empties + their children)
+				// Skinned meshes will be filtered out below (handled by skinEntries)
+				collectNodes(child, resolved, childMat, groupPath, groupAnimation)
 			} else if (child instanceof Group) {
 				const childPath = child.name ? [...groupPath, child.name] : groupPath
 				const childGA = child.duration ? child : groupAnimation
@@ -208,9 +211,11 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	}
 
 	// Split meshes into static (no animation, no morph) and animated/morphed groups
-	const isAnimated = e => e.node.animation || e.node.geometry._morphTargets.length > 0
-	const staticEntries = meshEntries.filter(e => !isAnimated(e))
-	const animatedEntries = meshEntries.filter(isAnimated)
+	// Skinned meshes are excluded — they're handled separately via skinEntries
+	const isSeparate = e => e.node.animation || e.node.geometry._morphTargets.length > 0 || e.node.separate
+	const isSkinned = e => e.node.geometry?.hasSkinning
+	const staticEntries = meshEntries.filter(e => !isSeparate(e) && !isSkinned(e))
+	const animatedEntries = meshEntries.filter(e => isSeparate(e) && !isSkinned(e))
 
 	/**
 	 * Process a single mesh: triangulate, compute normals/UVs, convert Z-up→Y-up.
@@ -586,10 +591,8 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 			skeleton: skeletonRootIdx,
 		})
 
-		// 5. Process and emit skinned meshes (children of the Skin node)
-		for (const child of skinNode.children) {
-			if (!child.geometry) continue
-			const mesh = child
+		// 5. Process skinned meshes — group by swatch to minimize draw calls
+		function processSkinChild(mesh) {
 			const geo = mesh.geometry
 			const swatch = mesh.swatch
 			const uvMode = mesh.uvMode || 'point'
@@ -621,21 +624,17 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 			}
 
 			// Positions: offset by bone world position + Z-up → Y-up
-			// Body parts are built at local origin; skinning requires vertices at
-			// their bind-pose world position so that boneMatrix * IBM * v = v in rest pose.
 			for (let i = 0; i < triCount; i++) {
 				const vi = indices[i] * 3
 				const pi = i * 3
 				let vx = geo._positions[vi], vy = geo._positions[vi + 1], vz = geo._positions[vi + 2]
 
-				// Offset by the vertex's primary bone world position (Z-up)
 				if (geo.hasSkinning) {
-					const boneIdx = geo._joints[indices[i] * 4] // primary bone
+					const boneIdx = geo._joints[indices[i] * 4]
 					const [bx, by, bz] = boneWorldPositions[boneIdx]
 					vx += bx; vy += by; vz += bz
 				}
 
-				// Z-up → Y-up: (x, y, z) → (x, z, -y)
 				positions[pi] = vx
 				positions[pi + 1] = vz
 				positions[pi + 2] = -vy
@@ -668,15 +667,43 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 				}
 			}
 
-			const meshIndex = emitMesh(mesh.name, positions, normals, uvs, triCount, [], skinJoints, skinWeights)
+			return { positions, normals, uvs, triCount, skinJoints, skinWeights }
+		}
 
-			const nodeObj = { name: mesh.name, mesh: meshIndex, skin: skinIndex }
-			// Skinned mesh position relative to skin origin (Z-up → Y-up)
-			const [mx, my, mz] = mesh.position || [0, 0, 0]
-			if (mx !== 0 || my !== 0 || mz !== 0) {
-				nodeObj.translation = zUpToYUp(mx, my, mz)
+		// Group skinned meshes by swatch
+		const skinGroups = new Map()
+		for (const child of skinNode.children) {
+			if (!child.geometry) continue
+			const key = child.swatch
+			if (!skinGroups.has(key)) skinGroups.set(key, [])
+			skinGroups.get(key).push(child)
+		}
+
+		// Emit one merged mesh per swatch group
+		for (const [swatch, meshes] of skinGroups) {
+			const parts = meshes.map(m => processSkinChild(m))
+			const totalTri = parts.reduce((s, p) => s + p.triCount, 0)
+
+			const mergedPos = new Float32Array(totalTri * 3)
+			const mergedNorm = new Float32Array(totalTri * 3)
+			const mergedUV = new Float32Array(totalTri * 2)
+			const mergedJoints = new Uint8Array(totalTri * 4)
+			const mergedWeights = new Float32Array(totalTri * 4)
+
+			let off3 = 0, off2 = 0, off4 = 0
+			for (const p of parts) {
+				mergedPos.set(p.positions, off3)
+				mergedNorm.set(p.normals, off3)
+				mergedUV.set(p.uvs, off2)
+				if (p.skinJoints) mergedJoints.set(p.skinJoints, off4)
+				if (p.skinWeights) mergedWeights.set(p.skinWeights, off4)
+				off3 += p.triCount * 3
+				off2 += p.triCount * 2
+				off4 += p.triCount * 4
 			}
-			gltfNodes.push(nodeObj)
+
+			const meshIndex = emitMesh(swatch, mergedPos, mergedNorm, mergedUV, totalTri, [], mergedJoints, mergedWeights)
+			gltfNodes.push({ name: swatch, mesh: meshIndex, skin: skinIndex })
 		}
 	}
 
@@ -888,7 +915,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	}
 
 	const gltf = {
-		asset: { version: '2.0', generator: 'falcra-glb' },
+		asset: { version: '2.0', generator: 'mesh-x' },
 		scene: 0,
 		scenes: [{
 			name: scene.name,
