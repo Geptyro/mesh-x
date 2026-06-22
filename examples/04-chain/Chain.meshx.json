@@ -1,0 +1,9 @@
+{
+  "props": {
+    "radiusX": { "type": "number", "min": 0.5, "max": 2.0, "default": 1.2 },
+    "radiusY": { "type": "number", "min": 0.2, "max": 1.0, "default": 0.45 },
+    "toothSpacing": { "type": "number", "min": 0.08, "max": 0.3, "default": 0.16 },
+    "animationDuration": { "type": "number", "min": 0.1, "max": 1.0, "default": 0.3 },
+    "material": { "type": "string", "default": "#3a3a40" }
+  }
+}

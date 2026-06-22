@@ -27,13 +27,18 @@ export default class Atlas {
 	}
 
 	/**
-	 * UV bounds of a swatch with 2px inset margin.
+	 * UV bounds of a swatch with an inset margin. The margin must be wide because
+	 * the atlas is mipmapped: a thin/minified face that samples near a cell edge
+	 * pulls in the neighbouring swatch at higher mip levels (most visibly bright
+	 * EMISSION bleeding from an adjacent glow cell). A ~14px inset (out of 256)
+	 * keeps sampling well inside the cell through several mip levels — the swatch
+	 * is statistically uniform so cropping the outer ring costs no detail.
 	 * Returns [uMin, uMax, vMin, vMax].
 	 */
 	swatchBounds(swatchName) {
 		const s = this.swatches[swatchName]
-		const marginU = 2.0 / this.width
-		const marginV = 2.0 / this.height
+		const marginU = 14.0 / this.width
+		const marginV = 14.0 / this.height
 
 		const uMin = s.col / this.cols + marginU
 		const uMax = (s.col + 1) / this.cols - marginU

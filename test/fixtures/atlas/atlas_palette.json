@@ -1,0 +1,14 @@
+{
+  "atlas": { "cols": 8, "rows": 8, "width": 256, "height": 256 },
+  "textures": {
+    "baseColor": "atlas_baseColor.png",
+    "orm": "atlas_orm.png",
+    "emission": "atlas_emission.png"
+  },
+  "swatches": {
+    "Dark_Metal":   { "col": 0, "row": 0 },
+    "Body_Metal":   { "col": 1, "row": 0 },
+    "Medium_Metal": { "col": 2, "row": 0 },
+    "Light_Metal":  { "col": 3, "row": 0 }
+  }
+}

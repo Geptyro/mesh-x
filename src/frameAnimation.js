@@ -10,6 +10,8 @@
  * FrameAnimation — JSX marker node for declaring animations
  */
 
+import { solveTwoBone3D } from './rigging/ik.js'
+
 // ── VertexGroup ──
 
 export class VertexGroup {
@@ -120,38 +122,13 @@ export class FKChain {
 	 */
 	ik(target, options) {
 		const base = options && options.base || this.base
-		const fwd = options && options.forward || this.forward
-		const upv = options && options.up || this.up
-		const l0 = this.segments[0].length
-		const l1 = this.segments[1].length
+		const forward = options && options.forward || this.forward
+		const up = options && options.up || this.up
 
-		// Delta from base to target
-		const dx = target[0] - base[0]
-		const dy = target[1] - base[1]
-		const dz = target[2] - base[2]
-
-		// Project onto chain plane
-		const fwdDist = dx * fwd[0] + dy * fwd[1] + dz * fwd[2]
-		const upDist = dx * upv[0] + dy * upv[1] + dz * upv[2]
-
-		// Clamp to reachable range
-		const rawD = Math.sqrt(fwdDist * fwdDist + upDist * upDist)
-		const d = Math.min(rawD, l0 + l1 - 0.0001)
-
-		// Base angle from chain root to target (atan2(fwd, up) matches solve convention)
-		const baseAngle = Math.atan2(fwdDist, upDist)
-
-		// Law of cosines: angle at base joint
-		const cosAlpha = (l0 * l0 + d * d - l1 * l1) / (2 * l0 * d)
-		const alpha = Math.acos(Math.max(-1, Math.min(1, cosAlpha)))
-		const upperAngle = baseAngle - alpha
-
-		// Law of cosines: angle at knee joint
-		const cosKnee = (l0 * l0 + l1 * l1 - d * d) / (2 * l0 * l1)
-		const kneeAngle = Math.acos(Math.max(-1, Math.min(1, cosKnee)))
-		const lowerAngle = upperAngle + (Math.PI - kneeAngle)
-
-		return [upperAngle, lowerAngle]
+		return solveTwoBone3D({
+			base, target, forward, up,
+			lengths: [this.segments[0].length, this.segments[1].length],
+		})
 	}
 
 	get endpoint() {

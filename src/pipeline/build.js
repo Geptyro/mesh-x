@@ -21,7 +21,7 @@
  *   list    — print all discovered buildable assets
  *
  * Assets are discovered automatically by convention:
- *   {Name}.falcra.json + {Name}.jsx → buildable target (default export is a Scene)
+ *   {Name}.meshx.json + {Name}.jsx → buildable target (default export is a Scene)
  */
 import { join } from 'path'
 import { watch as fsWatch } from 'fs'
@@ -37,8 +37,9 @@ async function buildAtlas(atlasDir) {
 	console.log('Atlas done!')
 }
 
-async function buildAll(srcDir, atlasDir) {
-	await buildAtlas(atlasDir)
+async function buildAll(srcDir, atlasDir, embedTextures) {
+	// Atlas is optional — color-mode projects (no atlasDir) skip atlas generation.
+	if (atlasDir) await buildAtlas(atlasDir)
 
 	const assets = discoverAssets(srcDir)
 	console.log(`Discovered ${assets.length} assets`)
@@ -46,7 +47,7 @@ async function buildAll(srcDir, atlasDir) {
 	const errors = []
 	await Promise.all(assets.map(async (asset) => {
 		try {
-			await buildAsset(asset, atlasDir)
+			await buildAsset(asset, atlasDir, embedTextures)
 		} catch (err) {
 			errors.push({ asset: asset.name, err })
 		}
@@ -92,7 +93,7 @@ function startWatch(srcDir, atlasDir) {
 	})
 }
 
-export default async function runBuild({ srcDir, atlasDir, command = 'all' }) {
+export default async function runBuild({ srcDir, atlasDir, command = 'all', embedTextures = false }) {
 	if (command === 'list') {
 		const assets = discoverAssets(srcDir)
 		console.log(formatAssetList(assets, srcDir))
@@ -100,7 +101,7 @@ export default async function runBuild({ srcDir, atlasDir, command = 'all' }) {
 	}
 
 	if (command === 'watch') {
-		await buildAll(srcDir, atlasDir)
+		await buildAll(srcDir, atlasDir, embedTextures)
 		startWatch(srcDir, atlasDir)
 		return
 	}
@@ -111,7 +112,7 @@ export default async function runBuild({ srcDir, atlasDir, command = 'all' }) {
 	}
 
 	if (command === 'all') {
-		await buildAll(srcDir, atlasDir)
+		await buildAll(srcDir, atlasDir, embedTextures)
 		return
 	}
 
@@ -124,5 +125,5 @@ export default async function runBuild({ srcDir, atlasDir, command = 'all' }) {
 		process.exit(1)
 	}
 
-	await buildAsset(asset, atlasDir)
+	await buildAsset(asset, atlasDir, embedTextures)
 }

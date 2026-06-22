@@ -22,10 +22,13 @@ export class MorphAnimation {
 }
 
 export class RotationAnimation {
-	constructor({ name, duration, axis, angle }) {
+	constructor({ name, duration, axis, angle, pingpong }) {
 		this.name = name || null
 		this.duration = duration || null
 		this.axis = axis
 		this.angle = angle
+		// pingpong: bake a 3-keyframe pendulum (-angle → +angle → -angle) so a plain
+		// looping clip swings BOTH ways (a bell, a pendulum). Default = one-way 0→angle.
+		this.pingpong = pingpong || false
 	}
 }

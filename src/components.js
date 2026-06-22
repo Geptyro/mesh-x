@@ -13,28 +13,30 @@ import { AnimationWorkspace, FrameAnimation } from './frameAnimation.js'
 
 export { Text, loadFont } from './text.js'
 
-export function Box({ name, swatch, uvMode, yBack, yFront, hx, zTop, zBot, cutouts, autoSmoothAngle }) {
+// Every component accepts EITHER `material` (color/PBR, atlas-free export) OR
+// `swatch` (atlas cell). They're passed straight through to Mesh.
+export function Box({ name, material, swatch, uvMode, yBack, yFront, hx, zTop, zBot, cutouts, autoSmoothAngle }) {
 	const geo = new GeometryBuilder()
 	boxPrimitive(geo, { yBack, yFront, hx, zTop, zBot, cutouts })
-	return new Mesh({ name, geometry: geo, swatch, uvMode, autoSmoothAngle })
+	return new Mesh({ name, geometry: geo, material, swatch, uvMode, autoSmoothAngle })
 }
 
-export function Extrude({ name, swatch, uvMode, profile, hx, autoSmoothAngle }) {
+export function Extrude({ name, material, swatch, uvMode, profile, hx, autoSmoothAngle }) {
 	const geo = new GeometryBuilder()
 	extrudePrimitive(geo, { profile, hx })
-	return new Mesh({ name, geometry: geo, swatch, uvMode, autoSmoothAngle })
+	return new Mesh({ name, geometry: geo, material, swatch, uvMode, autoSmoothAngle })
 }
 
-export function Cylinder({ name, swatch, uvMode, autoSmoothAngle, radius, radiusTop, radiusBot, halfHeight, zTop, zBot, segs }) {
+export function Cylinder({ name, material, swatch, uvMode, autoSmoothAngle, radius, radiusTop, radiusBot, halfHeight, zTop, zBot, segs }) {
 	const geo = new GeometryBuilder()
 	zCylinderPrimitive(geo, { radius, radiusTop, radiusBot, halfHeight, zTop, zBot, segs })
-	return new Mesh({ name, geometry: geo, swatch, uvMode, autoSmoothAngle })
+	return new Mesh({ name, geometry: geo, material, swatch, uvMode, autoSmoothAngle })
 }
 
-export function Sphere({ name, swatch, uvMode, autoSmoothAngle, radius, rx, ry, rz, segsLat, segsLon }) {
+export function Sphere({ name, material, swatch, uvMode, autoSmoothAngle, radius, rx, ry, rz, segsLat, segsLon }) {
 	const geo = new GeometryBuilder()
 	spherePrimitive(geo, { rx: rx || radius, ry, rz, segsLat, segsLon })
-	return new Mesh({ name, geometry: geo, swatch, uvMode, autoSmoothAngle })
+	return new Mesh({ name, geometry: geo, material, swatch, uvMode, autoSmoothAngle })
 }
 
 export function AnimatedMesh({ geometry, groups, chains, recomputeDepthFn, children, ...meshProps }) {

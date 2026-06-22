@@ -6,6 +6,8 @@ import Skin from './Skin.js'
 import { TranslationAnimation, MorphAnimation, RotationAnimation } from './animations.js'
 import { projectPoint, projectBox, projectCylinder, projectSphere } from './uv.js'
 import { deduplicateVertices, hashGeometry } from './build/optimize.js'
+import { cullStaticHidden } from './build/cullHidden.js'
+import { normalizeMaterial, materialKey, toGltfMaterial } from './material.js'
 
 const UV_PROJECTORS = {
 	point: projectPoint,
@@ -121,8 +123,64 @@ function matToQuat(m) {
  * @param {string} opts.atlasDir - path to atlas/ directory
  * @param {boolean} [opts.embedTextures=true] - embed atlas PNGs in the GLB
  */
-export default function writeGlb(scene, outPath, { atlasDir, embedTextures = true }) {
-	const atlas = new Atlas(atlasDir)
+export default function writeGlb(scene, outPath, { atlasDir, embedTextures = true, cullCoincident = true, cullOccluded = false } = {}) {
+	// Two material modes:
+	//  - ATLAS mode (atlasDir given): every mesh names a `swatch`, all meshes share
+	//    one atlas texture + one material (single draw call). UVs come from the
+	//    swatch's atlas cell.
+	//  - COLOR mode (no atlasDir): each mesh carries a `material` (PBR). writeGlb
+	//    emits one glTF material per distinct material and groups primitives by it.
+	//    No atlas, no textures, trivial UVs.
+	const colorMode = !atlasDir
+	const atlas = colorMode ? null : new Atlas(atlasDir)
+
+	// Collect distinct inline (color) materials → local index into _colorMaterials.
+	const _materialIndexByKey = new Map()
+	const _colorMaterials = [] // gltf material objects, index = value in the map above
+	function colorMaterialLocalIndex(spec) {
+		const norm = normalizeMaterial(spec)
+		const key = materialKey(norm)
+		let idx = _materialIndexByKey.get(key)
+		if (idx === undefined) {
+			idx = _colorMaterials.length
+			_colorMaterials.push(toGltfMaterial(norm, `Material_${idx}`))
+			_materialIndexByKey.set(key, idx)
+		}
+		return idx
+	}
+
+	// A mesh renders in COLOR (inline PBR material) when there's no atlas at all, or
+	// — inside an atlas build — when it carries an explicit `material` and no
+	// `swatch`. This lets an atlas asset mix swatch-driven meshes (shared atlas, one
+	// draw call) with a few inline-material meshes (e.g. a tinted lens) without
+	// losing either. Swatch meshes are untouched, so existing assets are identical.
+	function isColorMesh(mesh) {
+		if (colorMode) return true
+		return mesh.material != null && !mesh.swatch
+	}
+
+	// Atlas mode reserves glTF material 0 for the shared Atlas_Material; color
+	// materials follow it. Color mode has no atlas material, so they start at 0.
+	function gltfColorIndex(spec) {
+		const local = colorMaterialLocalIndex(spec)
+		return colorMode ? local : local + 1
+	}
+
+	// Resolve a mesh's per-triangle UV bounds. Atlas swatch meshes → the swatch
+	// cell; color meshes → a fixed dummy cell (UVs unused by flat color materials).
+	const DUMMY_BOUNDS = [0, 0, 0, 0]
+	function meshBounds(mesh) {
+		if (isColorMesh(mesh)) return DUMMY_BOUNDS
+		return atlas.swatchBounds(mesh.swatch)
+	}
+	function faceBounds(mesh, fs, fallback) {
+		if (isColorMesh(mesh)) return DUMMY_BOUNDS
+		return fs ? atlas.swatchBounds(fs) : fallback
+	}
+	// The glTF material index a mesh's primitive should point at.
+	function meshMaterialIndex(mesh) {
+		return isColorMesh(mesh) ? gltfColorIndex(mesh.material) : 0
+	}
 
 	// Collect Mesh and Empty nodes, flattening Groups (accumulate position offsets)
 	// Groups with names contribute to animation name prefixes (e.g. "LeftTrack.RearSpin")
@@ -217,28 +275,39 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	const staticEntries = meshEntries.filter(e => !isSeparate(e) && !isSkinned(e))
 	const animatedEntries = meshEntries.filter(e => isSeparate(e) && !isSkinned(e))
 
+	// Remove static faces no exterior camera can see. Two passes:
+	//  - coincident (default ON): exact internal seams between abutting solids —
+	//    same corners, opposite winding. Exact, zero risk.
+	//  - occluded (default OFF): raycast cull of faces fully enclosed by other
+	//    static geometry. Approximate — it over-culls visible faces on complex /
+	//    non-closed assets, so it's opt-in (cullOccluded:true) per asset.
+	// Static-only — animated/morphed/skinned/separate parts can move to reveal
+	// geometry, so they're neither culled nor used as occluders; a mesh can also
+	// opt out with `cullHidden: false`.
+	const cullResult = (cullCoincident || cullOccluded)
+		? cullStaticHidden(staticEntries, { coincident: cullCoincident, occluded: cullOccluded })
+		: { geoByEntry: new Map(), culledFaces: 0, coincidentFaces: 0, occludedFaces: 0 }
+	const cullGeoByEntry = cullResult.geoByEntry
+	const culledFaces = cullResult.culledFaces
+
 	/**
 	 * Process a single mesh: triangulate, compute normals/UVs, convert Z-up→Y-up.
 	 * @param {Mesh} mesh
 	 * @param {number[]|null} bakePosition - Z-up [x,y,z] to bake into vertices (null = no offset)
 	 * @param {number[]|null} bakeMatrix - 3x3 transform matrix in Z-up (null = identity)
 	 */
-	function processMesh(mesh, bakePosition, bakeMatrix) {
-		const geo = mesh.geometry
-		const swatch = mesh.swatch
+	function processMesh(mesh, geo, bakePosition, bakeMatrix) {
 		const uvMode = mesh.uvMode || 'point'
 
-		const bounds = atlas.swatchBounds(swatch)
+		const bounds = meshBounds(mesh)
 		const projector = UV_PROJECTORS[uvMode]
 
 		// Build per-triangle bounds if geometry has per-face swatch overrides
+		// (atlas mode only; color mode uses one material per mesh).
 		let boundsPerTri = null
-		if (geo.hasPerFaceSwatch) {
+		if (!colorMode && geo.hasPerFaceSwatch) {
 			const faceMap = geo.triangleFaceMap()
-			boundsPerTri = faceMap.map(fi => {
-				const fs = geo._faceSwatch[fi]
-				return fs ? atlas.swatchBounds(fs) : bounds
-			})
+			boundsPerTri = faceMap.map(fi => faceBounds(mesh, geo._faceSwatch[fi], bounds))
 		}
 
 		const indices = geo.triangulate()
@@ -247,7 +316,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 		const normals = mesh.autoSmoothAngle != null
 			? geo.computeAutoSmoothNormals(mesh.autoSmoothAngle)
 			: geo.computeFlatNormals()
-		const uvs = projector(geo, bounds, boundsPerTri)
+		const uvs = projector(geo, bounds, boundsPerTri, mesh.uvAxis)
 		const positions = new Float32Array(triCount * 3)
 
 		// Flip UV V: Blender convention (v=0 bottom) → glTF (v=0 top)
@@ -318,7 +387,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 		return { positions, normals, uvs, triCount, morphTargets }
 	}
 
-	function emitMesh(name, positions, normals, uvs, triCount, morphTargets, joints, weights, morphTargetNames) {
+	function emitMesh(name, positions, normals, uvs, triCount, morphTargets, joints, weights, morphTargetNames, materialIndex = 0) {
 		const dedup = deduplicateVertices(positions, normals, uvs, triCount, morphTargets || [], joints, weights)
 		const vtxCount = dedup.vertexCount
 
@@ -352,7 +421,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 				TEXCOORD_0: uvAcc,
 			},
 			indices: idxAcc,
-			material: 0,
+			material: materialIndex,
 		}
 
 		// Add morph targets to primitive
@@ -393,31 +462,47 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 		return meshIndex
 	}
 
-	// -- Merged static mesh --
+	// -- Merged static mesh(es) --
+	// Atlas mode: ALL static meshes merge into ONE primitive (one shared material →
+	// one draw call). Color mode: merge per material so each distinct color is its
+	// own primitive (still merged within a color, so N colors → N draw calls, not
+	// one-per-mesh).
 	if (staticEntries.length > 0) {
-		// Process all static meshes with baked transforms
-		const parts = staticEntries.map(({ node, resolvedPosition: rp, resolvedMatrix: rm }) => {
-			const hasPos = rp[0] !== 0 || rp[1] !== 0 || rp[2] !== 0
-			const hasMat = rm && !isIdentity(rm)
-			return processMesh(node, hasPos ? rp : null, hasMat ? rm : null)
-		})
-
-		// Concatenate into single arrays
-		const totalTri = parts.reduce((s, p) => s + p.triCount, 0)
-		const allPositions = new Float32Array(totalTri * 3)
-		const allNormals = new Float32Array(totalTri * 3)
-		const allUvs = new Float32Array(totalTri * 2)
-		let posOff = 0, uvOff = 0
-		for (const { positions, normals, uvs, triCount } of parts) {
-			allPositions.set(positions, posOff)
-			allNormals.set(normals, posOff)
-			allUvs.set(uvs, uvOff)
-			posOff += triCount * 3
-			uvOff += triCount * 2
+		// Group entries by the material/primitive they belong to.
+		const staticGroups = new Map() // groupMatIndex → { name, entries[] }
+		for (const entry of staticEntries) {
+			const mi = meshMaterialIndex(entry.node)
+			if (!staticGroups.has(mi)) staticGroups.set(mi, [])
+			staticGroups.get(mi).push(entry)
 		}
 
-		const meshIndex = emitMesh('Static', allPositions, allNormals, allUvs, totalTri)
-		gltfNodes.push({ name: 'Static', mesh: meshIndex })
+		for (const [matIndex, entries] of staticGroups) {
+			const parts = entries.map((entry) => {
+				const { node, resolvedPosition: rp, resolvedMatrix: rm } = entry
+				const hasPos = rp[0] !== 0 || rp[1] !== 0 || rp[2] !== 0
+				const hasMat = rm && !isIdentity(rm)
+				const geo = cullGeoByEntry.get(entry) || node.geometry
+				return processMesh(node, geo, hasPos ? rp : null, hasMat ? rm : null)
+			})
+
+			const totalTri = parts.reduce((s, p) => s + p.triCount, 0)
+			if (totalTri === 0) continue
+			const allPositions = new Float32Array(totalTri * 3)
+			const allNormals = new Float32Array(totalTri * 3)
+			const allUvs = new Float32Array(totalTri * 2)
+			let posOff = 0, uvOff = 0
+			for (const { positions, normals, uvs, triCount } of parts) {
+				allPositions.set(positions, posOff)
+				allNormals.set(normals, posOff)
+				allUvs.set(uvs, uvOff)
+				posOff += triCount * 3
+				uvOff += triCount * 2
+			}
+
+			const name = colorMode && staticGroups.size > 1 ? `Static_${matIndex}` : 'Static'
+			const meshIndex = emitMesh(name, allPositions, allNormals, allUvs, totalTri, undefined, undefined, undefined, undefined, matIndex)
+			gltfNodes.push({ name, mesh: meshIndex })
+		}
 	}
 
 	// -- Animated / morphed meshes (individual, with mesh sharing) --
@@ -427,7 +512,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	const meshCache = new Map()
 	for (const { node, resolvedPosition: rp, resolvedMatrix: rm } of animatedEntries) {
 		const bakeMatrix = node.animation instanceof RotationAnimation ? rm : null
-		const { positions, normals, uvs, triCount, morphTargets } = processMesh(node, null, bakeMatrix)
+		const { positions, normals, uvs, triCount, morphTargets } = processMesh(node, node.geometry, null, bakeMatrix)
 
 		const geoHash = hashGeometry(positions, normals, uvs, morphTargets)
 		let meshIndex = meshCache.get(geoHash)
@@ -464,7 +549,13 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 		}
 		if (rm && !isIdentity(rm)) {
 			const { rotation, scale } = decomposeMatrix(rm)
-			const zUpQ = matToQuat(rotation)
+			// matToQuat returns the CONJUGATE (inverse) rotation — harmless for an
+			// identity mount, but it MIRRORS a tilted mount empty (e.g. the rocket-pod
+			// tubes), so loaded rockets came out pointing opposite the JSX/housing.
+			// Negate the vector part to recover the true rotation. (Scoped to empties;
+			// the bone/animation paths use matToQuat too but aren't re-verified here.)
+			const q = matToQuat(rotation)
+			const zUpQ = [-q[0], -q[1], -q[2], q[3]]
 			nodeObj.rotation = [zUpQ[0], zUpQ[2], -zUpQ[1], zUpQ[3]]
 			if (scale[0] !== 1 || scale[1] !== 1 || scale[2] !== 1) {
 				nodeObj.scale = [scale[0], scale[2], scale[1]]
@@ -594,19 +685,15 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 		// 5. Process skinned meshes — group by swatch to minimize draw calls
 		function processSkinChild(mesh) {
 			const geo = mesh.geometry
-			const swatch = mesh.swatch
 			const uvMode = mesh.uvMode || 'point'
 
-			const bounds = atlas.swatchBounds(swatch)
+			const bounds = meshBounds(mesh)
 			const projector = UV_PROJECTORS[uvMode]
 
 			let boundsPerTri = null
-			if (geo.hasPerFaceSwatch) {
+			if (!colorMode && geo.hasPerFaceSwatch) {
 				const faceMap = geo.triangleFaceMap()
-				boundsPerTri = faceMap.map(fi => {
-					const fs = geo._faceSwatch[fi]
-					return fs ? atlas.swatchBounds(fs) : bounds
-				})
+				boundsPerTri = faceMap.map(fi => faceBounds(mesh, geo._faceSwatch[fi], bounds))
 			}
 
 			const indices = geo.triangulate()
@@ -615,7 +702,7 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 			const normals = mesh.autoSmoothAngle != null
 				? geo.computeAutoSmoothNormals(mesh.autoSmoothAngle)
 				: geo.computeFlatNormals()
-			const uvs = projector(geo, bounds, boundsPerTri)
+			const uvs = projector(geo, bounds, boundsPerTri, mesh.uvAxis)
 			const positions = new Float32Array(triCount * 3)
 
 			// Flip UV V
@@ -670,17 +757,21 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 			return { positions, normals, uvs, triCount, skinJoints, skinWeights }
 		}
 
-		// Group skinned meshes by swatch
-		const skinGroups = new Map()
+		// Group skinned meshes by their primitive identity: swatch (atlas mode) or
+		// material index (color mode). Each group → one merged primitive.
+		const skinGroups = new Map() // groupKey → { meshes[], materialIndex, name }
 		for (const child of skinNode.children) {
 			if (!child.geometry) continue
-			const key = child.swatch
-			if (!skinGroups.has(key)) skinGroups.set(key, [])
-			skinGroups.get(key).push(child)
+			const matIndex = meshMaterialIndex(child)
+			const key = isColorMesh(child) ? `mat_${matIndex}` : child.swatch
+			if (!skinGroups.has(key)) {
+				skinGroups.set(key, { meshes: [], materialIndex: matIndex, name: isColorMesh(child) ? `Skin_${matIndex}` : child.swatch })
+			}
+			skinGroups.get(key).meshes.push(child)
 		}
 
-		// Emit one merged mesh per swatch group
-		for (const [swatch, meshes] of skinGroups) {
+		// Emit one merged mesh per group
+		for (const { meshes, materialIndex, name } of skinGroups.values()) {
 			const parts = meshes.map(m => processSkinChild(m))
 			const totalTri = parts.reduce((s, p) => s + p.triCount, 0)
 
@@ -702,8 +793,8 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 				off4 += p.triCount * 4
 			}
 
-			const meshIndex = emitMesh(swatch, mergedPos, mergedNorm, mergedUV, totalTri, [], mergedJoints, mergedWeights)
-			gltfNodes.push({ name: swatch, mesh: meshIndex, skin: skinIndex })
+			const meshIndex = emitMesh(name, mergedPos, mergedNorm, mergedUV, totalTri, [], mergedJoints, mergedWeights, undefined, materialIndex)
+			gltfNodes.push({ name, mesh: meshIndex, skin: skinIndex })
 		}
 	}
 
@@ -749,18 +840,34 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 			const len = Math.sqrt(axYUp[0] ** 2 + axYUp[1] ** 2 + axYUp[2] ** 2)
 			if (len > 0) { axYUp[0] /= len; axYUp[1] /= len; axYUp[2] /= len }
 
+			// Quaternion about the world axis for a signed angle φ.
+			const quat = (phi) => {
+				const s = Math.sin(phi / 2)
+				return [axYUp[0] * s, axYUp[1] * s, axYUp[2] * s, Math.cos(phi / 2)]
+			}
+
+			if (animation.pingpong) {
+				// 3-keyframe pendulum: -angle → +angle → -angle (a plain loop swings both ways).
+				const timeData = new Float32Array([0, duration / 2, duration])
+				const timeView = addBufferView(new Uint8Array(timeData.buffer))
+				const timeAcc = addAccessor(timeView, 5126, 3, 'SCALAR', [0], [duration])
+				const lo = quat(-angle), hi = quat(angle)
+				const rotData = new Float32Array([...lo, ...hi, ...lo])
+				const rotView = addBufferView(new Uint8Array(rotData.buffer))
+				const rotAcc = addAccessor(rotView, 5126, 3, 'VEC4')
+				return {
+					sampler: { input: timeAcc, output: rotAcc, interpolation: 'LINEAR' },
+					target: { node: nodeIndex, path: 'rotation' },
+				}
+			}
+
 			const timeData = new Float32Array([0, duration])
 			const timeView = addBufferView(new Uint8Array(timeData.buffer))
 			const timeAcc = addAccessor(timeView, 5126, 2, 'SCALAR', [0], [duration])
 
 			// Quaternion keyframes: identity → rotation (geometry is pre-baked)
-			const halfA = angle / 2
-			const s = Math.sin(halfA)
-			const c = Math.cos(halfA)
-			const rotData = new Float32Array([
-				0, 0, 0, 1,
-				axYUp[0] * s, axYUp[1] * s, axYUp[2] * s, c,
-			])
+			const hi = quat(angle)
+			const rotData = new Float32Array([0, 0, 0, 1, ...hi])
 			const rotView = addBufferView(new Uint8Array(rotData.buffer))
 			const rotAcc = addAccessor(rotView, 5126, 2, 'VEC4')
 
@@ -794,8 +901,13 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	}
 
 	const gltfAnimations = []
-	// gltfNodes order: [static?], animated[0..N-1], empties[0..M-1]
-	const animatedNodeOffset = staticEntries.length > 0 ? 1 : 0
+	// gltfNodes order: [static nodes], animated[0..N-1], empties[0..M-1].
+	// Static meshes emit ONE node per material group (atlas mode → 1; mixing in inline
+	// `material` meshes, e.g. transparent glass, adds more) — so count the real groups,
+	// not a hardcoded 1, or every animation channel targets the wrong node (off-by-N).
+	const animatedNodeOffset = staticEntries.length > 0
+		? new Set(staticEntries.map(e => meshMaterialIndex(e.node))).size
+		: 0
 	const emptyNodeOffset = animatedNodeOffset + animatedEntries.length
 
 	// Partition entries into grouped (under GroupAnimations) and standalone
@@ -858,46 +970,60 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	let gltfSamplers = []
 	let gltfMaterials
 
-	if (embedTextures) {
-		const textureKeys = ['baseColor', 'orm', 'emission']
-
-		gltfSamplers = [{
-			magFilter: 9729, // LINEAR
-			minFilter: 9987, // LINEAR_MIPMAP_LINEAR
-			wrapS: 10497,    // REPEAT
-			wrapT: 10497,    // REPEAT
-		}]
-
-		for (const key of textureKeys) {
-			const imgData = atlas.loadTexture(key)
-			const viewIndex = addBufferView(imgData)
-			gltfImages.push({
-				bufferView: viewIndex,
-				mimeType: 'image/png',
-			})
-			gltfTextures.push({
-				sampler: 0,
-				source: gltfImages.length - 1,
-			})
-		}
-
-		gltfMaterials = [{
-			name: 'Atlas_Material',
-			pbrMetallicRoughness: {
-				baseColorTexture: { index: 0 },
-				metallicRoughnessTexture: { index: 1 },
-			},
-			emissiveTexture: { index: 2 },
-			emissiveFactor: [1, 1, 1],
-			occlusionTexture: { index: 1 },
-		}]
+	if (colorMode) {
+		// One PBR material per distinct color collected during mesh processing.
+		// No textures/samplers. Guarantee at least one material (some viewers
+		// dislike an empty materials array referenced by material:0).
+		gltfMaterials = _colorMaterials.length > 0
+			? _colorMaterials
+			: [toGltfMaterial(normalizeMaterial(null), 'Material_0')]
 	} else {
-		gltfMaterials = [{
-			name: 'Atlas_Material',
-			pbrMetallicRoughness: {
-				baseColorFactor: [1, 1, 1, 1],
-			},
-		}]
+		// Atlas mode: the shared Atlas_Material is material 0; any inline-material
+		// (color) meshes mixed into the asset follow it (indices 1..N). Assets using
+		// only swatches leave _colorMaterials empty → just [Atlas_Material].
+		let atlasMat
+		if (embedTextures) {
+			const textureKeys = ['baseColor', 'orm', 'emission']
+
+			gltfSamplers = [{
+				magFilter: 9729, // LINEAR
+				minFilter: 9987, // LINEAR_MIPMAP_LINEAR
+				wrapS: 10497,    // REPEAT
+				wrapT: 10497,    // REPEAT
+			}]
+
+			for (const key of textureKeys) {
+				const imgData = atlas.loadTexture(key)
+				const viewIndex = addBufferView(imgData)
+				gltfImages.push({
+					bufferView: viewIndex,
+					mimeType: 'image/png',
+				})
+				gltfTextures.push({
+					sampler: 0,
+					source: gltfImages.length - 1,
+				})
+			}
+
+			atlasMat = {
+				name: 'Atlas_Material',
+				pbrMetallicRoughness: {
+					baseColorTexture: { index: 0 },
+					metallicRoughnessTexture: { index: 1 },
+				},
+				emissiveTexture: { index: 2 },
+				emissiveFactor: [1, 1, 1],
+				occlusionTexture: { index: 1 },
+			}
+		} else {
+			atlasMat = {
+				name: 'Atlas_Material',
+				pbrMetallicRoughness: {
+					baseColorFactor: [1, 1, 1, 1],
+				},
+			}
+		}
+		gltfMaterials = [atlasMat, ..._colorMaterials]
 	}
 
 	// -- Assemble glTF JSON --
@@ -967,5 +1093,12 @@ export default function writeGlb(scene, outPath, { atlasDir, embedTextures = tru
 	binChunk.copy(glb, offset)
 
 	writeFileSync(outPath, glb)
-	return { byteLength: totalLength, meshCount: meshEntries.length, nodeCount: gltfNodes.length }
+	return {
+		byteLength: totalLength,
+		meshCount: meshEntries.length,
+		nodeCount: gltfNodes.length,
+		culledFaces,
+		coincidentFaces: cullResult.coincidentFaces,
+		occludedFaces: cullResult.occludedFaces,
+	}
 }

@@ -1,0 +1,8 @@
+{
+  "props": {
+    "groundLength": { "type": "number", "min": 0.2, "max": 1.5, "default": 0.5 },
+    "wheelRadius": { "type": "number", "min": 0.03, "max": 0.2, "default": 0.06 },
+    "padSpacing": { "type": "number", "min": 0.02, "max": 0.1, "default": 0.04 },
+    "animationDuration": { "type": "number", "min": 0.2, "max": 1.5, "default": 0.5 }
+  }
+}

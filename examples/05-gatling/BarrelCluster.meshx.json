@@ -1,0 +1,9 @@
+{
+  "props": {
+    "barrelCount": { "type": "int", "min": 3, "max": 12, "default": 6 },
+    "length": { "type": "number", "min": 0.8, "max": 3.0, "default": 1.6 },
+    "barrelRadius": { "type": "number", "min": 0.05, "max": 0.25, "default": 0.12 },
+    "clusterRadius": { "type": "number", "min": 0.15, "max": 0.5, "default": 0.28 },
+    "spinDuration": { "type": "number", "min": 0.05, "max": 0.5, "default": 0.15 }
+  }
+}
